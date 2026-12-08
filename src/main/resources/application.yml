@@ -1,0 +1,62 @@
+server:
+  port: ${PORT:8080}
+
+spring:
+  application:
+    name: animetracker-backend
+  servlet:
+    multipart:
+      max-file-size: 15MB
+      max-request-size: 15MB
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+gateway:
+  security:
+    enabled: ${GATEWAY_AUTH_ENABLED:false}
+    header-name: X-App-Key
+    api-key: ${GATEWAY_APP_KEY:}
+  http:
+    connect-timeout-ms: 10000
+    read-timeout-ms: 20000
+  providers:
+    jikan:
+      base-url: https://api.jikan.moe/v4
+      cache-ttl-seconds: 300
+    anilist:
+      base-url: https://graphql.anilist.co
+      cache-ttl-seconds: 300
+    tmdb:
+      base-url: https://api.themoviedb.org/3
+      api-key-param: api_key
+      api-key: ${TMDB_API_KEY:}
+      cache-ttl-seconds: 600
+    rawg:
+      base-url: https://api.rawg.io/api
+      api-key-param: key
+      api-key: ${RAWG_API_KEY:}
+      cache-ttl-seconds: 600
+    freetogame:
+      base-url: https://www.freetogame.com/api
+      cache-ttl-seconds: 600
+    gamerpower:
+      base-url: https://www.gamerpower.com/api
+      cache-ttl-seconds: 300
+    mangadex:
+      base-url: https://api.mangadex.org
+      cache-ttl-seconds: 300
+    consumet:
+      base-url: https://api.consumet.org
+      cache-ttl-seconds: 300
+    tracemoe:
+      base-url: https://api.trace.moe
+      cache-ttl-seconds: 0
+    saucenao:
+      base-url: https://saucenao.com
+      api-key-param: api_key
+      api-key: ${SAUCENAO_API_KEY:}
+      cache-ttl-seconds: 0
