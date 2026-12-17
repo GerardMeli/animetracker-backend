@@ -12,22 +12,26 @@ import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
 import org.springframework.stereotype.Service
 import org.springframework.util.LinkedMultiValueMap
+import org.springframework.web.client.ResourceAccessException
 import org.springframework.web.client.RestClient
 import org.springframework.web.client.RestClientResponseException
 import org.springframework.web.multipart.MultipartHttpServletRequest
 import org.springframework.web.util.UriComponentsBuilder
 import java.net.URI
 import java.security.MessageDigest
+import kotlin.math.min
 
 /**
  * Forwards incoming gateway requests to the configured external API provider,
- * injecting server-side API keys and caching eligible responses.
+ * injecting server-side API keys, applying per-provider rate limits, retrying transient
+ * upstream failures, and caching eligible responses.
  */
 @Service
 class ProxyService(
     private val properties: GatewayProperties,
     private val restClient: RestClient,
-    private val cacheService: GatewayCacheService
+    private val cacheService: GatewayCacheService,
+    private val rateLimiter: ProviderRateLimiter
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
 
@@ -45,7 +49,7 @@ class ProxyService(
         val targetUri = buildTargetUri(config, subPath, request)
         val method = HttpMethod.valueOf(request.method)
         val isMultipart = request is MultipartHttpServletRequest
-        val cacheKey = if (!isMultipart && isCacheable(provider, method)) {
+        val cacheKey = if (!isMultipart && isCacheable(provider, config, method)) {
             buildCacheKey(method, targetUri, rawBody)
         } else {
             null
@@ -57,34 +61,81 @@ class ProxyService(
             }
         }
 
-        return try {
-            val response = executeUpstream(method, targetUri, request, rawBody, isMultipart)
-            val statusCode = response.statusCode.value()
-            val body = response.body ?: ByteArray(0)
-            val contentType = response.headers.contentType?.toString()
-
-            if (cacheKey != null && response.statusCode.is2xxSuccessful) {
-                cacheService.put(provider, cacheKey, CachedResponse(response.statusCode, contentType, body))
-            }
-
-            toResponseEntity(statusCode, contentType, body, cacheStatus = if (cacheKey != null) "MISS" else "BYPASS")
-        } catch (ex: RestClientResponseException) {
-            log.warn("Upstream {} returned {}: {}", targetUri, ex.statusCode.value(), ex.statusText)
-            toResponseEntity(
-                statusCode = ex.statusCode.value(),
-                contentType = ex.responseHeaders?.contentType?.toString(),
-                body = ex.responseBodyAsByteArray,
-                cacheStatus = "ERROR"
-            )
-        } catch (ex: Exception) {
-            log.error("Failed calling upstream {}: {}", targetUri, ex.message, ex)
-            ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+        val decision = rateLimiter.acquire(provider)
+        if (!decision.allowed) {
+            log.warn("Local rate limit exceeded for provider {}", provider)
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, decision.retryAfterSeconds.toString())
+                .header("X-Gateway-Cache", "BYPASS")
                 .contentType(MediaType.APPLICATION_JSON)
-                .body("""{"error":"Bad Gateway","message":"${ex.message?.replace("\"", "'") ?: "Upstream error"}"}""".toByteArray())
+                .body("""{"error":"Too Many Requests","provider":"$provider","retryAfterSeconds":${decision.retryAfterSeconds}}""".toByteArray())
+        }
+
+        val retryable = !isMultipart && isRetryable(provider, method)
+        val maxAttempts = if (retryable) properties.retry.maxRetries.coerceAtLeast(0) + 1 else 1
+        var attempt = 0
+
+        while (true) {
+            attempt++
+            try {
+                val response = executeUpstream(config, method, targetUri, request, rawBody, isMultipart)
+                val statusCode = response.statusCode.value()
+                val body = response.body ?: ByteArray(0)
+                val contentType = response.headers.contentType?.toString()
+
+                if (cacheKey != null && response.statusCode.is2xxSuccessful) {
+                    cacheService.put(provider, cacheKey, CachedResponse(response.statusCode, contentType, body))
+                }
+
+                return toResponseEntity(statusCode, contentType, body, cacheStatus = if (cacheKey != null) "MISS" else "BYPASS")
+            } catch (ex: RestClientResponseException) {
+                val status = ex.statusCode.value()
+                if (attempt < maxAttempts && isRetryableStatus(status)) {
+                    val backoffMs = computeBackoffMs(attempt, ex.responseHeaders?.getFirst(HttpHeaders.RETRY_AFTER))
+                    log.warn(
+                        "Upstream {} returned {} (attempt {}/{}), retrying in {}ms",
+                        redactUri(targetUri, config),
+                        status,
+                        attempt,
+                        maxAttempts,
+                        backoffMs
+                    )
+                    sleepQuietly(backoffMs)
+                    continue
+                }
+
+                log.warn("Upstream {} returned {}: {}", redactUri(targetUri, config), status, ex.statusText)
+                return toResponseEntity(
+                    statusCode = status,
+                    contentType = ex.responseHeaders?.contentType?.toString(),
+                    body = ex.responseBodyAsByteArray,
+                    cacheStatus = "ERROR"
+                )
+            } catch (ex: ResourceAccessException) {
+                if (attempt < maxAttempts) {
+                    val backoffMs = computeBackoffMs(attempt, null)
+                    log.warn(
+                        "Upstream {} unreachable (attempt {}/{}), retrying in {}ms: {}",
+                        redactUri(targetUri, config),
+                        attempt,
+                        maxAttempts,
+                        backoffMs,
+                        ex.message
+                    )
+                    sleepQuietly(backoffMs)
+                    continue
+                }
+                log.error("Failed calling upstream {}: {}", redactUri(targetUri, config), ex.message, ex)
+                return badGatewayResponse(ex.message)
+            } catch (ex: Exception) {
+                log.error("Failed calling upstream {}: {}", redactUri(targetUri, config), ex.message, ex)
+                return badGatewayResponse(ex.message)
+            }
         }
     }
 
     private fun executeUpstream(
+        config: ProviderProperties,
         method: HttpMethod,
         targetUri: URI,
         request: HttpServletRequest,
@@ -96,12 +147,21 @@ class ProxyService(
             .header(HttpHeaders.USER_AGENT, "AnimeTracker-Backend/1.0")
 
         request.getHeader(HttpHeaders.ACCEPT)?.let { spec.header(HttpHeaders.ACCEPT, it) }
+        request.getHeader(HttpHeaders.ACCEPT_LANGUAGE)?.let { spec.header(HttpHeaders.ACCEPT_LANGUAGE, it) }
+
+        val apiKeyHeader = config.apiKeyHeader
+        val apiKey = config.apiKey
+        if (!apiKeyHeader.isNullOrBlank() && !apiKey.isNullOrBlank()) {
+            spec.header(apiKeyHeader, apiKey)
+        }
 
         if (isMultipart) {
             val multipartRequest = request as MultipartHttpServletRequest
             val form = LinkedMultiValueMap<String, Any>()
             multipartRequest.parameterMap.forEach { (key, values) ->
-                values.forEach { form.add(key, it) }
+                if (key != config.apiKeyParam) {
+                    values.forEach { form.add(key, it) }
+                }
             }
             multipartRequest.multiFileMap.forEach { (key, files) ->
                 files.forEach { file ->
@@ -142,11 +202,52 @@ class ProxyService(
             builder.queryParam(apiKeyParam, apiKey)
         }
 
-        return builder.build(true).toUri()
+        return builder.encode().build().toUri()
     }
 
-    private fun isCacheable(provider: String, method: HttpMethod): Boolean {
+    internal fun redactUri(uri: URI, config: ProviderProperties): String {
+        val raw = uri.toString()
+        val secret = config.apiKey
+        return if (!secret.isNullOrBlank()) raw.replace(secret, "***") else raw
+    }
+
+    private fun isCacheable(provider: String, config: ProviderProperties, method: HttpMethod): Boolean {
+        if (config.cacheTtlSeconds <= 0) return false
         return method == HttpMethod.GET || (provider == "anilist" && method == HttpMethod.POST)
+    }
+
+    private fun isRetryable(provider: String, method: HttpMethod): Boolean {
+        return method == HttpMethod.GET || method == HttpMethod.HEAD || (provider == "anilist" && method == HttpMethod.POST)
+    }
+
+    private fun isRetryableStatus(status: Int): Boolean {
+        return status == 429 || status == 502 || status == 503 || status == 504
+    }
+
+    private fun computeBackoffMs(attempt: Int, retryAfterHeader: String?): Long {
+        val maxBackoff = properties.retry.maxBackoffMs.coerceAtLeast(100)
+        val headerSeconds = retryAfterHeader?.trim()?.toLongOrNull()
+        if (headerSeconds != null && headerSeconds > 0) {
+            return min(headerSeconds * 1000L, maxBackoff)
+        }
+        val base = properties.retry.initialBackoffMs.coerceAtLeast(50)
+        val exponential = base * (1L shl (attempt - 1).coerceAtMost(6))
+        return min(exponential, maxBackoff)
+    }
+
+    private fun sleepQuietly(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun badGatewayResponse(message: String?): ResponseEntity<ByteArray> {
+        val safeMessage = (message ?: "Upstream error").replace("\"", "'")
+        return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body("""{"error":"Bad Gateway","message":"$safeMessage"}""".toByteArray())
     }
 
     private fun buildCacheKey(method: HttpMethod, uri: URI, body: ByteArray?): String {

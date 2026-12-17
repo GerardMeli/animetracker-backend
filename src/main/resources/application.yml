@@ -4,6 +4,14 @@ server:
 spring:
   application:
     name: animetracker-backend
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:h2:file:./data/animetracker;AUTO_SERVER=TRUE}
+    username: ${SPRING_DATASOURCE_USERNAME:sa}
+    password: ${SPRING_DATASOURCE_PASSWORD:}
+  jpa:
+    hibernate:
+      ddl-auto: ${JPA_DDL_AUTO:update}
+    open-in-view: false
   servlet:
     multipart:
       max-file-size: 15MB
@@ -20,16 +28,33 @@ gateway:
     enabled: ${GATEWAY_AUTH_ENABLED:false}
     header-name: X-App-Key
     api-key: ${GATEWAY_APP_KEY:}
+  auth:
+    jwt-secret: ${JWT_SECRET:change-me-in-production-animetracker-jwt-secret-key-256bits}
+    jwt-expiration-ms: ${JWT_EXPIRATION_MS:2592000000}
   http:
     connect-timeout-ms: 10000
     read-timeout-ms: 20000
+  retry:
+    max-retries: 2
+    initial-backoff-ms: 300
+    max-backoff-ms: 2000
+  cors:
+    enabled: ${GATEWAY_CORS_ENABLED:true}
+    allowed-origins:
+      - "*"
   providers:
     jikan:
       base-url: https://api.jikan.moe/v4
       cache-ttl-seconds: 300
+      rate-limit-per-second: 3.0
+      rate-limit-burst: 3
+      rate-limit-wait-ms: 3000
     anilist:
       base-url: https://graphql.anilist.co
       cache-ttl-seconds: 300
+      rate-limit-per-second: 1.5
+      rate-limit-burst: 5
+      rate-limit-wait-ms: 3000
     tmdb:
       base-url: https://api.themoviedb.org/3
       api-key-param: api_key
@@ -49,14 +74,23 @@ gateway:
     mangadex:
       base-url: https://api.mangadex.org
       cache-ttl-seconds: 300
+      rate-limit-per-second: 4.0
+      rate-limit-burst: 5
+      rate-limit-wait-ms: 2000
     consumet:
       base-url: https://api.consumet.org
       cache-ttl-seconds: 300
     tracemoe:
       base-url: https://api.trace.moe
       cache-ttl-seconds: 0
+      rate-limit-per-second: 1.0
+      rate-limit-burst: 2
+      rate-limit-wait-ms: 3000
     saucenao:
       base-url: https://saucenao.com
       api-key-param: api_key
       api-key: ${SAUCENAO_API_KEY:}
       cache-ttl-seconds: 0
+      rate-limit-per-second: 0.5
+      rate-limit-burst: 2
+      rate-limit-wait-ms: 3000
